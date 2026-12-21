@@ -79,7 +79,8 @@ Model = os.environ.get("RACE_MODEL", _BACKEND["race"])
 CLEAN_Model = os.environ.get("CLEAN_MODEL", _BACKEND["clean"])
 FACT_Model = os.environ.get("FACT_MODEL", _BACKEND["fact"])
 
-# Jina is unchanged — citation scraping still uses it.
+# Jina is the default citation scraper; set CITATION_SCRAPER=crawl4ai for a
+# free local alternative (see scrape_url below).
 READ_API_KEY = os.environ.get("JINA_API_KEY", "")
 
 # ── Generation config ─────────────────────────────────────────────
@@ -246,16 +247,91 @@ class WebScrapingJinaTool:
             }
 
 
-# Lazy-init Jina tool: only instantiate when JINA_API_KEY is actually needed.
+class WebScrapingCrawl4AITool:
+    """Free, local alternative to Jina for the FACT scrape step.
+
+    Uses crawl4ai's headless browser (``pip install crawl4ai`` then
+    ``crawl4ai-setup``). Returns the same dict shape as WebScrapingJinaTool.
+    Full page Markdown is kept (not crawl4ai's pruned "fit" Markdown) so a
+    cited fact in a sidebar or table is not dropped before validation.
+    """
+
+    def __init__(self, page_timeout_ms: Optional[int] = None):
+        try:
+            import crawl4ai  # noqa: F401
+        except ImportError as e:
+            raise ValueError(
+                "CITATION_SCRAPER=crawl4ai needs the crawl4ai package. "
+                "Install it with `pip install crawl4ai` and run `crawl4ai-setup`."
+            ) from e
+        self.page_timeout_ms = page_timeout_ms or int(
+            os.environ.get("CRAWL4AI_PAGE_TIMEOUT_MS", "60000")
+        )
+
+    async def _crawl(self, url: str):
+        from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
+
+        run_config = CrawlerRunConfig(
+            cache_mode=CacheMode.BYPASS,
+            page_timeout=self.page_timeout_ms,
+            verbose=False,
+        )
+        async with AsyncWebCrawler(config=BrowserConfig(headless=True, verbose=False)) as crawler:
+            return await crawler.arun(url=url, config=run_config)
+
+    def __call__(self, url: str) -> Dict[str, Any]:
+        import asyncio
+
+        try:
+            result = asyncio.run(self._crawl(url))
+            if not getattr(result, "success", False):
+                raise Exception(
+                    f"crawl4ai failed for {url}: {getattr(result, 'error_message', '') or 'unknown error'}"
+                )
+            markdown = getattr(result, "markdown", None)
+            content = getattr(markdown, "raw_markdown", None) or (str(markdown) if markdown else "")
+            metadata = getattr(result, "metadata", None)
+            metadata = metadata if isinstance(metadata, dict) else {}
+            return {
+                'url': getattr(result, "url", None) or url,
+                'title': metadata.get("title") or "",
+                'description': metadata.get("description") or "",
+                'content': content,
+                'publish_time': 'unknown',
+            }
+        except Exception as e:
+            logger.error(str(e))
+            return {
+                'url': url,
+                'content': '',
+                'error': str(e)
+            }
+
+
+# Which tool fetches cited pages for FACT: "jina" (default, paid, needs
+# JINA_API_KEY) or "crawl4ai" (free, local browser).
+CITATION_SCRAPER = os.environ.get("CITATION_SCRAPER", "jina").strip().lower()
+
+# Lazy-init: only instantiate the scraper when it is actually needed.
 # Lets users run the RACE pipeline without setting JINA_API_KEY.
-_jina_tool: Optional[WebScrapingJinaTool] = None
+_scrape_tool = None
+
+
+def _make_scrape_tool():
+    if CITATION_SCRAPER == "jina":
+        return WebScrapingJinaTool()
+    if CITATION_SCRAPER == "crawl4ai":
+        return WebScrapingCrawl4AITool()
+    raise ValueError(
+        f"Unknown CITATION_SCRAPER={CITATION_SCRAPER!r}; expected 'jina' or 'crawl4ai'"
+    )
 
 
 def scrape_url(url: str) -> Dict[str, Any]:
-    global _jina_tool
-    if _jina_tool is None:
-        _jina_tool = WebScrapingJinaTool()
-    return _jina_tool(url)
+    global _scrape_tool
+    if _scrape_tool is None:
+        _scrape_tool = _make_scrape_tool()
+    return _scrape_tool(url)
 
 
 if __name__ == "__main__":
@@ -263,4 +339,5 @@ if __name__ == "__main__":
     print(f"Base URL: {_BASE_URL}")
     print(f"RACE Model: {Model}")
     print(f"FACT Model: {FACT_Model}")
+    print(f"Citation scraper: {CITATION_SCRAPER}")
     print(f"Key env: {_KEY_ENV} (set={bool(API_KEY)})")

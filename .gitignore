@@ -213,4 +213,5 @@ docs/build/
 htmlcov/
 
 # Performance profiling
-*.prof 
+*.prof results-budget/
+results-official/
